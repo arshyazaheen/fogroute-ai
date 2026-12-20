@@ -1,0 +1,44 @@
+{
+  "widgets": [
+    {
+      "type": "metric",
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "FogRoute API Lambda Invocations & Errors",
+        "metrics": [
+          ["AWS/Lambda", "Invocations", "FunctionName", "fogroute-ai-api-prod"],
+          [".", "Errors", ".", "."],
+          [".", "Throttles", ".", "."]
+        ],
+        "stat": "Sum",
+        "period": 300,
+        "region": "ap-south-1"
+      }
+    },
+    {
+      "type": "metric",
+      "width": 12,
+      "height": 6,
+      "properties": {
+        "title": "Lambda p50 / p95 Duration (ms)",
+        "metrics": [
+          ["AWS/Lambda", "Duration", "FunctionName", "fogroute-ai-api-prod", { "stat": "p50" }],
+          ["...", { "stat": "p95" }]
+        ],
+        "period": 300,
+        "region": "ap-south-1"
+      }
+    },
+    {
+      "type": "log",
+      "width": 24,
+      "height": 6,
+      "properties": {
+        "title": "Hazard Reports & Rerouting Events (CloudWatch Logs Insights)",
+        "query": "SOURCE '/aws/lambda/fogroute-ai-api-prod' | fields @timestamp, level, message, meta.id, meta.status | filter message like /Hazard/ or level = 'ERROR' | sort @timestamp desc | limit 50",
+        "region": "ap-south-1"
+      }
+    }
+  ]
+}

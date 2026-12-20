@@ -1,0 +1,11 @@
+{
+  "CORSRules": [
+    {
+      "AllowedHeaders": ["Content-Type", "x-amz-server-side-encryption"],
+      "AllowedMethods": ["PUT", "GET"],
+      "AllowedOrigins": ["http://localhost:5173", "https://your-fogroute-domain.example.com"],
+      "ExposeHeaders": ["ETag"],
+      "MaxAgeSeconds": 3000
+    }
+  ]
+}

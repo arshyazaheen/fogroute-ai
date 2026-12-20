@@ -1,0 +1,309 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  FogRoute AI — Serverless Backend (API Gateway HTTP API v2, AWS Lambda,
+  Amazon DynamoDB with TTL & GSIs, Amazon S3 encrypted uploads, CloudWatch
+  Logs/Dashboard/Alarms, and least-privilege IAM roles).
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  AllowedOrigin:
+    Type: String
+    Default: https://your-fogroute-domain.example.com
+    Description: CORS origin allowed to call API Gateway and upload to S3.
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Random HMAC-SHA256 secret (use Secrets Manager / SSM SecureString in production).
+  GeminiApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional Google Gemini API key for AI route explanations & image analysis.
+  OpenWeatherApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional OpenWeatherMap API key (Open-Meteo requires no key).
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 20
+    MemorySize: 512
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        NODE_ENV: production
+        STORAGE_MODE: dynamodb
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        JWT_SECRET: !Ref JwtSecret
+        DYNAMODB_HAZARDS_TABLE: !Ref HazardsTable
+        DYNAMODB_USERS_TABLE: !Ref UsersTable
+        DYNAMODB_JOURNEYS_TABLE: !Ref JourneysTable
+        DYNAMODB_SHARES_TABLE: !Ref SharesTable
+        S3_UPLOADS_BUCKET: !Ref RoadUploadsBucket
+        CLOUDWATCH_LOG_GROUP: !Sub /aws/lambda/fogroute-ai-api-${StageName}
+        OPEN_METEO_BASE_URL: https://api.open-meteo.com/v1/forecast
+        OPENWEATHER_API_KEY: !Ref OpenWeatherApiKey
+        GEMINI_API_KEY: !Ref GeminiApiKey
+        GEMINI_MODEL: gemini-2.0-flash
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Amazon API Gateway HTTP API (v2) with CORS & Throttling
+  # ---------------------------------------------------------------------------
+  FogRouteHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 200
+        ThrottlingRateLimit: 100
+
+  # ---------------------------------------------------------------------------
+  # Least-Privilege IAM Role for FogRoute Lambda API
+  # ---------------------------------------------------------------------------
+  FogRouteLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FogRouteLeastPrivilegePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/fogroute-*
+              - Sid: DynamoDBTablesAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt HazardsTable.Arn
+                  - !Sub ${HazardsTable.Arn}/index/*
+                  - !GetAtt UsersTable.Arn
+                  - !Sub ${UsersTable.Arn}/index/*
+                  - !GetAtt JourneysTable.Arn
+                  - !GetAtt SharesTable.Arn
+                  - !Sub ${SharesTable.Arn}/index/*
+              - Sid: S3HazardPhotosPresign
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub ${RoadUploadsBucket.Arn}/hazards/*
+
+  # ---------------------------------------------------------------------------
+  # AWS Lambda Function (Unified HTTP API v2 router)
+  # ---------------------------------------------------------------------------
+  FogRouteApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub fogroute-ai-api-${StageName}
+      CodeUri: ../backend/lambda-bundle
+      Handler: index.handler
+      Role: !GetAtt FogRouteLambdaRole.Arn
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogRouteHttpApi
+            Path: /api/{proxy+}
+            Method: ANY
+
+  FogRouteLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/fogroute-ai-api-${StageName}
+      RetentionInDays: 30
+
+  # ---------------------------------------------------------------------------
+  # Amazon DynamoDB Tables (On-Demand PAY_PER_REQUEST + Encryption + TTL)
+  # ---------------------------------------------------------------------------
+  HazardsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub fogroute-hazards-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: verificationStatus
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-timestamp-index
+          KeySchema:
+            - AttributeName: verificationStatus
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiryEpoch
+        Enabled: true
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub fogroute-users-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  JourneysTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub fogroute-journeys-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: sortKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: sortKey
+          KeyType: RANGE
+
+  SharesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub fogroute-shares-${StageName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: token
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: token
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: userId-index
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiryEpoch
+        Enabled: true
+
+  # ---------------------------------------------------------------------------
+  # Amazon S3 Bucket for Uploaded Road Photographs (Private + Presigned URLs)
+  # ---------------------------------------------------------------------------
+  RoadUploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub fogroute-road-uploads-${StageName}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldHazardPhotos
+            Status: Enabled
+            Prefix: hazards/
+            ExpirationInDays: 90
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [PUT, GET]
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 3000
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Alarm for Lambda Error Spikes
+  # ---------------------------------------------------------------------------
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub fogroute-api-errors-${StageName}
+      AlarmDescription: Triggers when FogRoute AI Lambda records >=5 errors in 5 minutes.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FogRouteApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  ApiEndpoint:
+    Description: Base HTTPS URL of the FogRoute AI API Gateway endpoint.
+    Value: !Sub https://${FogRouteHttpApi}.execute-api.${AWS::Region}.amazonaws.com/api
+  UploadsBucketName:
+    Description: Private S3 bucket for road hazard photographs.
+    Value: !Ref RoadUploadsBucket
+  HazardsTableName:
+    Value: !Ref HazardsTable

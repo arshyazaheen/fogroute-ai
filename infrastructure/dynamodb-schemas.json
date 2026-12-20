@@ -1,0 +1,43 @@
+{
+  "tables": [
+    {
+      "name": "fogroute-hazards",
+      "partitionKey": "id (S)",
+      "ttlAttribute": "expiryEpoch (N - Unix epoch seconds)",
+      "globalSecondaryIndexes": [
+        {
+          "name": "status-timestamp-index",
+          "partitionKey": "verificationStatus (S)",
+          "sortKey": "timestamp (S)"
+        }
+      ],
+      "productionUpgradeNote": "At multi-million user scale, add geohash-prefix GSI (e.g., precision-5 geohash partition + timestamp sort) to eliminate Scans."
+    },
+    {
+      "name": "fogroute-users",
+      "partitionKey": "id (S)",
+      "globalSecondaryIndexes": [
+        {
+          "name": "email-index",
+          "partitionKey": "email (S)"
+        }
+      ]
+    },
+    {
+      "name": "fogroute-journeys",
+      "partitionKey": "userId (S)",
+      "sortKey": "sortKey (S = startedAt#id)"
+    },
+    {
+      "name": "fogroute-shares",
+      "partitionKey": "token (S)",
+      "ttlAttribute": "expiryEpoch (N)",
+      "globalSecondaryIndexes": [
+        {
+          "name": "userId-index",
+          "partitionKey": "userId (S)"
+        }
+      ]
+    }
+  ]
+}
